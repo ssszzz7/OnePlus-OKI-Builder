@@ -1262,10 +1262,13 @@ jobs:
           fi
           H=include/linux/susfs_def.h
           if ! grep -q 'linux/thread_info\.h' "$H"; then
-            sed -i '/#include <linux\/cred\.h>/a #include <linux/sched.h>\n#include <linux/thread_info.h>' "$H"
-            echo "已让 susfs_def.h 自带 sched/thread_info 头"
+            sed -i '1i #include <linux/thread_info.h>' "$H"
+            sed -i '1i #include <linux/sched.h>' "$H"
+            sed -i '1i #include <linux/cred.h>' "$H"
+            echo "已让 susfs_def.h 自带 cred/sched/thread_info 头"
           fi
-          grep -nE '#include <linux/(sched|thread_info|cred)\.h>' "$H" || true
+          head -8 "$H"
+          grep -q 'linux/thread_info\.h' "$H" || { echo "::error::susfs_def.h 头补充失败"; exit 1; }
           n=0
           while IFS= read -r f; do
             [ -z "$f" ] && continue
