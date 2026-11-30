@@ -1260,6 +1260,12 @@ jobs:
             echo "::warning::没有 susfs_def.h，跳过"
             exit 0
           fi
+          H=include/linux/susfs_def.h
+          if ! grep -q 'linux/thread_info\.h' "$H"; then
+            sed -i '/#include <linux\/cred\.h>/a #include <linux/sched.h>\n#include <linux/thread_info.h>' "$H"
+            echo "已让 susfs_def.h 自带 sched/thread_info 头"
+          fi
+          grep -nE '#include <linux/(sched|thread_info|cred)\.h>' "$H" || true
           n=0
           while IFS= read -r f; do
             [ -z "$f" ] && continue
