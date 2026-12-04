@@ -137,8 +137,8 @@ jobs:
 
       - name: Check Inputs
         env:
-          SUFFIX: ${{ '8-o-g41deda485168' }}
-          BUILD_TIME: ${{ 'Wed Apr 20 17:16:18 UTC 2022' }}
+          SUFFIX: ${{ '5-gb2a876903b49-ab14541642-4k' }}
+          BUILD_TIME: ${{ 'Tue Dec 01 05:42:27 UTC 2026' }}
           SUSFS_META: ${{ '' }}
         run: |
           python3 - <<'PY'
