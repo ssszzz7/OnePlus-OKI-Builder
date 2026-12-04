@@ -1,0 +1,1568 @@
+name: Build OnePlus 15 SELinux fix once
+on:
+  push:
+    paths:
+      - '.github/workflows/Build OnePlus SELinux Fix Once.yml'
+
+jobs:
+  build:
+    name: ${{ 'oneplus_15' }}｜内核 ${{ '6.12.23' }}｜OS ${{ '16.0.3.503' }}
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_COMPILERCHECK: "none"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_NOHARDLINK: "true"
+      CCACHE_IS_KERNEL_COMPILING: "true"
+      CCACHE_MAXSIZE: 5G
+    steps:
+      - name: Resolve Device Config
+        env:
+          INPUT_FILE: ${{ 'oneplus_15' }}
+        run: |
+          FILE="${INPUT_FILE##*（}"; FILE="${FILE%）}"; FILE="${FILE%% *}"
+          echo "FILE=$FILE" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Extract Manifest Info
+        id: extract_info
+        env:
+          FILE: ${{ env.FILE }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          if [[ "$FILE" =~ ^(.+)_([a-zA-Z])$ ]]; then
+            FILE_CONF="${BASH_REMATCH[1]}"
+          else
+            FILE_CONF="$FILE"
+          fi
+          FILE_BASE=$(echo "$FILE_CONF" | sed -E 's/_bak//g; /_aosp/{s/_aosp//g;s/$/(AOSP)/;}; s/_([a-zA-Z0-9])/\U\1/g; s/^oneplus/OnePlus/; s/^realme/RealME/; s/^oppo/OPPO/')
+          mkdir -p ".repo/manifests_fallback"
+          XML_PATH=".repo/manifests_fallback/${FILE}.xml"
+          README_PATH=".repo/manifests_fallback/README.md"
+          echo "处理 FILE=$FILE, CONF=$FILE_CONF, BASE=$FILE_BASE"
+          echo "FILE_CONF=$FILE_CONF" >> $GITHUB_ENV
+          echo "FILE_BASE=$FILE_BASE" >> $GITHUB_ENV
+
+          # 动态调用源码清单仓库，仓库优先级：1️⃣ OnePlusOSS → 2️⃣ Dynamic → 3️⃣ Appendix
+          DYNAMIC_REPO_INPUT="siri666666"
+          declare -A REPOS
+          REPOS["OnePlusOSS"]="OnePlusOSS|kernel_manifest"
+          REPOS["Dynamic"]="${DYNAMIC_REPO_INPUT}|kernel_manifest"
+          REPOS["Appendix"]="siri666666|Kernel_Manifest_Appendix"
+
+          FOUND_REPO=""
+          FOUND_BRANCH=""
+
+          check_repo() {
+            local ENTRY=$1
+            local OWNER=${ENTRY%%|*}
+            local REPO_NAME=${ENTRY##*|}
+
+            echo "🌐 尝试拉取 ${OWNER}/${REPO_NAME} 分支列表..."
+            BRANCHES=$(git ls-remote --heads https://github.com/${OWNER}/${REPO_NAME}.git | sed 's|.*refs/heads/||')
+
+            if [[ -z "$BRANCHES" ]]; then
+              echo "⚠️ ${OWNER}/${REPO_NAME} 分支列表获取失败，请尝试重新运行工作流。"
+              return 1
+            fi
+            for BRANCH in $BRANCHES; do
+              XML_URL="https://raw.githubusercontent.com/${OWNER}/${REPO_NAME}/${BRANCH}/${FILE}.xml"
+              README_URL="https://raw.githubusercontent.com/${OWNER}/${REPO_NAME}/${BRANCH}/README.md"
+
+              if curl -sf --head "$XML_URL" >/dev/null; then
+                echo "✅ 在 ${OWNER}/${REPO_NAME} 找到 ${FILE}.xml (分支: ${BRANCH})"
+                curl -s -o "$XML_PATH" "$XML_URL"
+                curl -s -o "$README_PATH" "$README_URL" || true
+
+                FOUND_REPO="$OWNER"
+                FOUND_REPO_NAME="$REPO_NAME"
+                FOUND_BRANCH="$BRANCH"
+
+                return 0
+              fi
+            done
+            return 1
+          }
+          if ! check_repo "${REPOS["OnePlusOSS"]}"; then
+            if ! check_repo "${REPOS["Dynamic"]}"; then
+              check_repo "${REPOS["Appendix"]}"
+            fi
+          fi
+          if [[ -z "$FOUND_REPO" || ! -s "$XML_PATH" ]]; then
+            echo "❌ 无法在任何仓库中找到 ${FILE}.xml"
+            exit 8
+          fi
+          echo "MANIFEST_REPO=$FOUND_REPO" >> "$GITHUB_ENV"
+          echo "MANIFEST_REPO_NAME=$FOUND_REPO_NAME" >> "$GITHUB_ENV"
+          echo "MANIFEST_BRANCH=$FOUND_BRANCH" >> "$GITHUB_ENV"
+
+          # 解析 revision 字符串
+          REVISION=$(grep -oP '<project[^>]+revision="\K[^"]+' "$XML_PATH" | head -n1 || true)
+          echo "解析 FILE 获取 CPU 和 ANDROID_VERSION..."
+          # 提取 CPU
+          CPU=$(echo "$REVISION" | sed -E 's#^(oneplus|realme|oppo)/([^_]+).*#\2#')
+          # 提取 ANDROID_VERSION
+          ANDROID_VERSION=$(echo "$REVISION" | grep -oP '\d+\.\d+(\.\d+)?')
+          if [[ -n "$CPU" && -n "$ANDROID_VERSION" ]]; then
+            echo "✅ CPU=$CPU, ANDROID_VERSION=$ANDROID_VERSION"
+            echo "CPU=$CPU" >> $GITHUB_ENV
+            echo "ANDROID_VERSION=$ANDROID_VERSION" >> $GITHUB_ENV
+            # 获取短位 Android 版本号
+            echo "ANDROID_SHORT_VERSION=${ANDROID_VERSION%%.*}" >> $GITHUB_ENV
+          else
+            echo "❌ 无法从 revision 中提取 CPU 或 ANDROID_VERSION"
+            exit 1
+          fi
+
+          echo "解析 README.md 获取 CPUD 和 BUILD_METHOD..."
+          if [[ -s "$README_PATH" ]]; then
+            BUILD_LINE=$(grep -m1 'oplus_build_kernel.sh' "$README_PATH" || true)
+            if [[ -n "$BUILD_LINE" ]]; then
+              CPUD=$(echo "$BUILD_LINE" | awk '{print $(NF-1)}')
+              BUILD_METHOD=$(echo "$BUILD_LINE" | awk '{print $NF}')
+              echo "✅ CPUD=$CPUD, BUILD_METHOD=$BUILD_METHOD"
+              echo "CPUD=$CPUD" >> $GITHUB_ENV
+              echo "BUILD_METHOD=$BUILD_METHOD" >> $GITHUB_ENV
+            else
+              echo "❌ README.md 中未找到构建命令"
+            fi
+          else
+            echo "❌ README.md 下载失败或为空"
+          fi
+
+          # 传递组合信息
+          echo "value=${FILE_BASE}_Android${ANDROID_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Check Inputs
+        env:
+          SUFFIX: ${{ '8-o-g41deda485168' }}
+          BUILD_TIME: ${{ 'Wed Apr 20 17:16:18 UTC 2022' }}
+          SUSFS_META: ${{ '' }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          # 首尾空白多是复制时带上的，直接去掉；后续步骤统一用这里写入的 env.SUFFIX / BUILD_TIME / SUSFS_META
+          suffix = os.environ.get("SUFFIX", "").strip()
+          build_time = os.environ.get("BUILD_TIME", "").strip()
+          susfs = os.environ.get("SUSFS_META", "").strip()
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"SUFFIX={suffix}\nBUILD_TIME={build_time}\nSUSFS_META={susfs}\n")
+          ok = True
+          if susfs and not re.fullmatch(r"\d+|[0-9a-fA-F]{7,40}", susfs):
+              print(f"::error title=SUSFS::SUSFS 版本「{susfs}」不对，留空=最新，填数字=往回退几个提交，填哈希=指定提交")
+              ok = False
+          if suffix:
+              if suffix.startswith("-") or re.search(r"\s", suffix):
+                  print(f"::error title=Kernel Suffix::内核后缀「{suffix}」不能以 - 开头或中间带空格，只填原厂内核版本里 androidXX- 后面的内容，如 8-g11d7ebe61a81-abogki537459655-4k")
+                  ok = False
+              elif re.match(r"\d+\.\d+\.\d+-android\d+-", suffix):
+                  print(f"::error title=Kernel Suffix::内核后缀填了整串内核版本，只填 androidXX- 后面的内容，如 {suffix.split('-', 2)[2]}")
+                  ok = False
+          if build_time and not re.fullmatch(r"[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d [A-Z]+ \d{4}", build_time):
+              print(f"::error title=Build Time::构建时间「{build_time}」格式不对，只填 uname -v 里 PREEMPT 后面的时间，如 Tue Jun 30 05:53:43 UTC 2026")
+              ok = False
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Summarize Inputs
+        if: ${{ !cancelled() }}
+        env:
+          INPUTS: ${{ toJSON(github.event.inputs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          # 选项名和顺序直接读本工作流的 inputs 定义，增删改选项后这里自动跟着变
+          wf = os.environ["GITHUB_WORKFLOW_REF"].split("@")[0].split("/", 2)[2]
+          text = open(os.path.join(os.environ["GITHUB_WORKSPACE"], wf), encoding="utf-8").read()
+          block = text.split("\n    inputs:\n", 1)[1].split("\njobs:", 1)[0]
+          defs = re.findall(r'(?m)^      ([A-Za-z_]+):\n(?:        (?!description).*\n)*        description: "(.*)"', block)
+          inputs = json.loads(os.environ.get("INPUTS") or "{}")
+          def show(v, desc):
+              v = "" if v is None else str(v).lower() if isinstance(v, bool) else str(v).strip()
+              if v in ("true", "false"):
+                  return "✅ 是" if v == "true" else "❌ 否"
+              if not v:
+                  m = re.search(r"留空=([^；;，,）)]+)", desc)
+                  return f"（留空：{m.group(1)}）" if m else "（未填）"
+              return "`" + v.replace("`", "'").replace("|", "\\|") + "`"
+          out = ["### 本次构建选项", "", "| 选项 | 值 |", "|---|---|"]
+          for key, desc in defs:
+              label = re.split(r"[，,；;（(]", desc, maxsplit=1)[0].strip()
+              out.append(f"| {label} | {show(inputs.get(key), desc)} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n\n")
+          PY
+
+      - name: Early Kernel Version Check
+        env:
+          DEVICE_KERNEL: ${{ '6.12.23' }}
+          DEVICE_FIRMWARE: ${{ '16.0.3.503' }}
+          SIBLING_SOURCE: ${{ 'false' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - "$GITHUB_WORKSPACE/.repo/manifests_fallback" <<'PY'
+          import json, os, re, sys, urllib.parse, urllib.request
+          import xml.etree.ElementTree as ET
+          dev = "".join(os.environ.get("DEVICE_KERNEL", "").split())
+          m = re.match(r"\d+\.\d+\.\d+", dev)
+          if not m:
+              print(f"::error title=Kernel Version::设备内核版本格式不对：「{dev}」，请填写如 6.1.141")
+              sys.exit(1)
+          dev = m.group()
+          if not re.search(r"\d+(?:\.\d+){2,3}", os.environ.get("DEVICE_FIRMWARE", "")):
+              print(f"::error title=OS Version::系统版本格式不对：「{os.environ.get('DEVICE_FIRMWARE', '')}」，请填写如 16.0.2.402")
+              sys.exit(1)
+
+          # 国行/外版同一硬件的机型：内核源码在同一仓库、同一清单分支，只是分支名不同（已逐对核对过清单）
+          TWIN_PAIRS = [
+              ("oneplus_pad_pro_b", "oneplus_pad2_b"),
+              ("oneplus_ace5_b", "oneplus_13r_b"),
+              ("oneplus_ace3_b", "oneplus_12r_b"),
+              ("oneplus_13t_b", "oneplus_13s_b"),
+              ("oneplus_ace_3v_b", "oneplus_nord_4_b"),
+              ("oneplus_ace2_b", "oneplus_11r_b"),
+              ("oneplus_ace_pro_v", "oneplus_10t_v"),
+              ("oneplus_ace_v", "oneplus_10r_v"),
+              ("oneplus_pad_2_pro_b", "oneplus_pad_3_b"),
+              ("oneplus_ace_6t", "oneplus_15r"),
+          ]
+          TWINS = {**dict(TWIN_PAIRS), **{b: a for a, b in TWIN_PAIRS}}
+
+          def fw_ver(label):
+              m = re.search(r"\d+(?:\.\d+){2,3}", label or "")
+              return tuple(map(int, m.group().split("."))) if m else None
+          def short(label):
+              # OPD2404_16.0.0.202(CN01) → 16.0.0.202
+              m = re.search(r"\d+(?:\.\d+){2,3}", label or "")
+              return m.group() if m else label
+          def syncs(owner, name, branch):
+              out = []
+              for page in (1, 2, 3):
+                  req = urllib.request.Request(
+                      f"https://api.github.com/repos/{owner}/{name}/commits?sha={urllib.parse.quote(branch)}&per_page=100&page={page}",
+                      headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"})
+                  commits = json.load(urllib.request.urlopen(req, timeout=60))
+                  found = [(fw_ver(m.group(1)), m.group(1), c["sha"]) for c in commits
+                           if (m := re.match(r"Synchronize code for (?:OnePlus )?(\S+)", c["commit"]["message"])) and fw_ver(m.group(1))]
+                  out += found
+                  if len(commits) < 100 or (out and not found):
+                      break
+              return sorted(out)
+          def load(path):
+              root = ET.parse(path).getroot()
+              remotes = {r.get("name"): (r.get("fetch") or "").rstrip("/") for r in root.findall("remote")}
+              default = root.find("default")
+              def_remote = default.get("remote") if default is not None else ""
+              def_rev = default.get("revision") if default is not None else ""
+              proj = None
+              for p in root.findall("project"):
+                  dests = [l.get("dest", "") for l in p.findall("linkfile")]
+                  if p.get("path", "").endswith("kernel_platform/common") or "kernel_platform/common" in dests:
+                      proj = p
+                      break
+              return root, remotes, def_remote, def_rev, proj
+
+          def resolve(path):
+              """在一份清单里找内核版本为 dev 的源码，返回 (状态, 信息, 最新源码内核)：
+              ok=最新源码一致；pinned=已把清单锁定到信息里的固件；fail=找不到（信息为说明）；skip=无法提前核对（信息为原因）"""
+              try:
+                  root, remotes, def_remote, def_rev, proj = load(path)
+              except Exception:
+                  return "skip", "未读到源码清单", None
+              if proj is None:
+                  return "skip", "清单中未找到内核源码项目", None
+              fetch = remotes.get(proj.get("remote") or def_remote, "")
+              owner = re.match(r"https://github\.com/([^/]+)$", fetch)
+              rev = proj.get("revision") or def_rev
+              if not owner or not rev:
+                  return "skip", "内核源码不在 GitHub 上", None
+              def kernel_at(ref):
+                  url = f"https://raw.githubusercontent.com/{owner.group(1)}/{proj.get('name')}/{ref}/Makefile"
+                  mk = urllib.request.urlopen(url, timeout=60).read().decode("utf-8", "replace")
+                  v = [re.search(rf"^{k} = (\d+)", mk, re.M) for k in ("VERSION", "PATCHLEVEL", "SUBLEVEL")]
+                  return ".".join(x.group(1) for x in v) if all(v) else None
+              try:
+                  src = kernel_at(rev)
+              except Exception:
+                  return "skip", "读取源码 Makefile 失败", None
+              if not src:
+                  return "skip", "源码 Makefile 中没有版本号", None
+              if src == dev:
+                  return "ok", src, src
+
+              # 最新源码对不上时，到清单分支历史里找内核版本一致的那次固件同步（一加每次固件发布提交一次「Synchronize code for 机型_固件版本」）
+              projects = []
+              for p in root.findall("project"):
+                  o = re.match(r"https://github\.com/([^/]+)$", remotes.get(p.get("remote") or def_remote, ""))
+                  r = p.get("revision") or def_rev
+                  if o and r and not re.fullmatch(r"[0-9a-f]{40}", r):
+                      projects.append((p.get("name"), o.group(1), r))
+              try:
+                  hist = {n: h for n, o, r in projects if (h := syncs(o, n, r))}
+              except Exception as e:
+                  return "fail", f"最新源码是 {src}，查历史版本时出错：{e}", src
+              if not hist.get(proj.get("name")):
+                  return "fail", f"只有最新源码 {src}，没有历史版本可选", src
+              # 某仓库在某固件时的状态 = 不晚于该固件的最近一次同步（没改动的仓库那次不会提交）
+              cands, table, kver = [], [], {}
+              for fw, label in sorted({e[0]: e[1] for h in hist.values() for e in h}.items()):
+                  pins = {n: ([e for e in h if e[0] <= fw] or [None])[-1] for n, h in hist.items()}
+                  if None in pins.values():
+                      continue
+                  sha = pins[proj.get("name")][2]
+                  if sha not in kver:
+                      try:
+                          kver[sha] = kernel_at(sha)
+                      except Exception as e:
+                          return "fail", f"最新源码是 {src}，读 {short(label)} 的源码时出错：{e}", src
+                  table.append(f"{short(label)} 是 {kver[sha]}")
+                  if kver[sha] == dev:
+                      cands.append((fw, label, pins))
+              if not cands:
+                  return "fail", "，".join(table), src
+              want = fw_ver(os.environ.get("DEVICE_FIRMWARE"))
+              later = [c for c in cands if want and c[0] >= want]
+              fw, label, pins = later[0] if later else cands[-1]
+
+              text = open(path, encoding="utf-8", newline="").read()
+              for n, o, r in projects:
+                  if n not in pins:
+                      continue
+                  upstream = r if r.startswith("refs/") else f"refs/heads/{r}"
+                  text = re.sub(rf'<project\b[^>]*\bname="{re.escape(n)}"[^>]*>',
+                                lambda m: re.sub(r'\s(?:revision|upstream)="[^"]*"', "", m.group()).replace(
+                                    f'name="{n}"', f'name="{n}" revision="{pins[n][2]}" upstream="{upstream}"', 1),
+                                text)
+              open(path, "w", encoding="utf-8", newline="").write(text)
+              return "pinned", label, src
+
+          def put_env(**kv):
+              with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+                  f.writelines(f"{k}={v}\n" for k, v in kv.items())
+
+          base, file = sys.argv[1], os.environ["FILE"]
+          state, info, src = resolve(f"{base}/{file}.xml")
+          if state == "skip":
+              print(f"::notice title=Kernel Version::{info}，将在拉取源码后再核对")
+              sys.exit(0)
+          if state == "ok":
+              print(f"::notice title=Kernel Version::提前核对通过：设备内核版本 {dev} 与源码一致")
+              sys.exit(0)
+          if state == "pinned":
+              put_env(SOURCE_FIRMWARE=info)
+              print(f"::warning title=Kernel Version::最新源码内核 {src} 与设备 {dev} 不一致，已改用系统版本 {info} 的源码（内核 {dev}）")
+              sys.exit(0)
+
+          # 本机型源码里没有设备内核时，按勾选借用国行/外版同款的源码；借用后后续步骤的 FILE 都指向它，产物名仍用所选机型
+          detail = [f"{file} → {info}"]
+          twin = TWINS.get(file)
+          if twin and os.environ.get("SIBLING_SOURCE") == "true":
+              tpath = f"{base}/{twin}.xml"
+              url = "https://raw.githubusercontent.com/{}/{}/{}/{}.xml".format(
+                  os.environ["MANIFEST_REPO"], os.environ["MANIFEST_REPO_NAME"], urllib.parse.quote(os.environ["MANIFEST_BRANCH"]), twin)
+              try:
+                  urllib.request.urlretrieve(url, tpath)
+                  tproj = load(tpath)[4]
+              except Exception:
+                  tproj = None
+              own = load(f"{base}/{file}.xml")[4].get("name")
+              if tproj is None:
+                  detail.append(f"同款 {twin} → 清单分支 {os.environ['MANIFEST_BRANCH']} 里没有它的清单")
+              elif tproj.get("name") != own:
+                  detail.append(f"同款 {twin} 的内核仓库不一样（{tproj.get('name')}），没借")
+              else:
+                  state, info, src = resolve(tpath)
+                  if state in ("ok", "pinned"):
+                      put_env(FILE=twin, SOURCE_DEVICE=twin, **({"SOURCE_FIRMWARE": info} if state == "pinned" else {}))
+                      tag = f"系统版本 {short(info)}" if state == "pinned" else "最新源码"
+                      used = f"系统版本 {short(info)} 的源码" if state == "pinned" else "最新源码"
+                      print(f"::warning title=Kernel Version::{file} 的源码还没更新到内核 {dev}，这次用同款 {twin} 的{used}来编。两边可能有细微差别，刷之前记得备份原厂 boot")
+                      with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                          f.write(f"### 这次用的是同款 `{twin}` 的源码（{tag}）\n\n")
+                      sys.exit(0)
+                  detail.append(f"同款 {twin} → {info}")
+          elif twin:
+              # 有同款可借但没勾选：只提示去勾选，不再建议升级系统（本机型源码往往比设备还旧）
+              newer = tuple(map(int, dev.split("."))) > tuple(map(int, src.split(".")))
+              own = f"{file} 的源码目前只到 {src}" if newer else f"{file} 的源码目前有的：{info}"
+              print(f"::error title=Kernel Version::没找到内核 {dev} 的源码，硬编出来很可能开不了机，所以先停了。{own}。勾上「借用国行/外版同款源码」可以试试同款 {twin} 的源码")
+              sys.exit(1)
+          print(f"::error title=Kernel Version::没找到内核 {dev} 的源码，硬编出来很可能开不了机，所以先停了。目前有的：{'；'.join(detail)}。可以把设备升到其中一个系统版本再编，或者等一加更新源码")
+          sys.exit(1)
+          PY
+
+      - name: Stash Manifests
+        run: cp -r "$GITHUB_WORKSPACE/.repo" "$HOME/manifest-stash"
+
+      - name: Maximize Build Space
+        if: ${{ 'false' == 'false' }}
+        env:
+          ROOT_RESERVE_MB: '8192'
+          TEMP_RESERVE_MB: '2048'
+          REMOVE_DOTNET: 'true'
+          REMOVE_ANDROID: 'true'
+          REMOVE_HASKELL: 'true'
+          REMOVE_CODEQL: 'true'
+        run: bash scripts/maximize-build-space.sh
+
+      - name: Restore Manifests
+        run: |
+          # 清理磁盘会把新卷挂载到工作目录，清单需要放回
+          mkdir -p "$GITHUB_WORKSPACE/.repo"
+          cp -rn "$HOME/manifest-stash/." "$GITHUB_WORKSPACE/.repo/"
+
+      - name: Configure Git
+        run: |
+          git config --global user.name "builder"
+          git config --global user.email "builder@localhost"
+          mkdir kernel_workspace && cd kernel_workspace
+          git clone https://github.com/${{ github.repository }}.git -b ${{ github.ref_name }} Action-Build
+
+      - name: Debug Show Selected Inputs
+        env:
+          BUILD_TIME: ${{ env.BUILD_TIME }}
+          SUFFIX: ${{ env.SUFFIX }}
+        run: |
+          echo "------------------------------"
+
+          echo "Selected CPU: ${{ env.CPU }}"
+          echo "Selected CPUD: ${{ env.CPUD }}"
+          echo "Selected ANDROID_VERSION: ${{ env.ANDROID_VERSION }}"
+          echo "Selected BUILD_METHOD: ${{ env.BUILD_METHOD }}"
+          echo "Selected FILE: ${{ env.FILE }}"
+          echo "Selected KPM: ${{ 'KPM' }}"
+          echo "Custom SUSFS_META: ${{ '' }}"
+          echo "Custom KSU_META: ${{ 'main/builtin-new/OnePlus-OKI/5a3ec4145059ed2c4f22c70a16a28a616e104c33' }}"
+          echo "Selected LSM_BBG: ${{ 'true' }}"
+          echo "Selected SUSFS_DEV: ${{ 'false' }}"
+          echo "Selected FAST_BUILD: ${{ 'true' }}"
+          echo "Selected UNICODE_BYPASS: ${{ 'true' }}"
+          echo "Selected LZ4_UPDATE: ${{ 'false' }}"
+          echo "Custom BUILD_TIME: $BUILD_TIME"
+          echo -n "BUILD_TIME Unicode: "
+          CHECK_TEXT="$BUILD_TIME" python3 "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/check_unicode_format.py" --mode build_time
+          echo "Custom SUFFIX: $SUFFIX"
+          echo -n "SUFFIX Unicode: "
+          CHECK_TEXT="$SUFFIX" python3 "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/check_unicode_format.py" --mode suffix
+
+      - name: Check Disk Space
+        run: df -h
+
+      - name: Create and Enable 3G Swap
+        run: |
+          sudo swapoff -a
+          sudo fallocate -l 3G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Set Cache Environment
+        if: ${{ 'false' == 'false' }}
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache_${{ env.FILE }}" >> $GITHUB_ENV
+          mkdir -p "$HOME/.ccache_${{ env.FILE }}"
+          echo "set: $HOME/.ccache_${{ env.FILE }}"
+
+      - name: Reject Check
+        run: |
+          REJ_CHECKER="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/check_rejects.sh"
+          chmod +x "$REJ_CHECKER"
+          echo "REJ_CHECKER=$REJ_CHECKER" >> $GITHUB_ENV
+
+      - name: Restore APT Cache
+        id: apt-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/.apt-pkg-cache
+          key: apt-cache-${{ runner.os }}-${{ github.ref_name }}-v6
+
+      - name: Install Dependencies
+        run: |
+          export APT_PACKAGES="python3 git curl libelf-dev build-essential flex bison libssl-dev libncurses-dev lz4 zlib1g-dev libxml2-utils rsync unzip gawk dos2unix kmod libdw-dev elfutils dwarves"
+          bash "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/cache_apt_pkgs.sh" ~/.apt-pkg-cache
+
+      - name: Setup Kotlin
+        run: |
+          KOTLIN_VERSION="2.4.10"
+          curl -sL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o kotlinc.zip
+          unzip -q kotlinc.zip -d "$HOME"
+          echo "$HOME/kotlinc/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Ccache-ECS
+        run: |
+         LIB_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/lib"
+         sudo cp -f "$LIB_DIR/ccache" /usr/bin/ccache && sudo chmod +x /usr/bin/ccache
+
+      - name: Restore Ccache
+        if: ${{ 'false' == 'false' }}
+        id: restore-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ env.FILE }}-${{ env.BUILD_METHOD }}-${{ 'true' == 'true' && 'alpha' || 'beta' }}-17.0
+
+      - name: Restore ThinLTO Cache
+        if: ${{ 'false' == 'false' && 'true' == 'true' }}
+        id: restore-thinlto
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ github.workspace }}/kernel_workspace/.thinlto-cache
+          key: thinlto-${{ runner.os }}-${{ github.ref_name }}-${{ env.FILE }}-17.0
+
+      - name: Initialize Ccache
+        if: ${{ 'false' == 'false' }}
+        run: |
+          INIT_FLAG="${{ env.CCACHE_DIR }}/.ccache_initialized"
+          if command -v ccache >/dev/null 2>&1; then
+            if [ ! -f "$INIT_FLAG" ]; then
+              echo "初始化 ccache (${{ env.CCACHE_DIR }})..."
+              mkdir -p "${{ env.CCACHE_DIR }}"
+              ccache -M ${{ env.CCACHE_MAXSIZE }}
+              touch "$INIT_FLAG"
+              echo "✅ ccache 初始化完成"
+            else
+              echo "✅ ccache 已初始化，跳过"
+            fi
+          else
+            echo "❌ 未安装 ccache，跳过"
+          fi
+          ccache -s
+
+      - name: Install Repo Tool
+        run: |
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/repo
+          chmod a+x ~/repo
+          sudo mv ~/repo /usr/local/bin/repo
+
+      - name: Initialize Repo and Sync
+        env:
+          FILE: ${{ env.FILE }}
+        run: |
+          cd kernel_workspace
+          mkdir -p .repo/manifests
+          cp "$GITHUB_WORKSPACE/.repo/manifests_fallback/${FILE}.xml" ".repo/manifests/${FILE}.xml"
+          BASE_URL="https://github.com/${MANIFEST_REPO}/${MANIFEST_REPO_NAME}.git"
+
+          echo "使用$MANIFEST_REPO/$MANIFEST_REPO_NAME($MANIFEST_BRANCH)初始化仓库..."
+          repo init -u "$BASE_URL" -b "$MANIFEST_BRANCH" -m "${FILE}.xml" --depth=1 --no-clone-bundle --no-tags
+          # repo init 会用清单仓库里的原文件覆盖，放回可能已锁定到旧固件的清单
+          cp "$GITHUB_WORKSPACE/.repo/manifests_fallback/${FILE}.xml" ".repo/manifests/${FILE}.xml"
+          sed -i -e '/prebuilts\/asuite"/{/ks-kernel\.lnx\.5\.0\.r3-rel/d}' -e '/tools\/tradefederation\/prebuilts"/{/ks-kernel\.lnx\.5\.0\.r3-rel/d}' ".repo/manifests/${FILE}.xml"
+          repo sync -c -j$(nproc) --no-clone-bundle --no-tags --force-sync
+
+          KERNEL_REPOS=""
+          KERNEL_REPOS_PATH=$(find . -type f -name "build.config.msm.common" | head -n 1)
+          if [[ -n "$KERNEL_REPOS_PATH" ]]; then
+            KERNEL_REPOS=$(echo "${KERNEL_REPOS_PATH#./}" | cut -d/ -f2)
+            echo "✅ 发现 build.config.msm.common: $KERNEL_REPOS_PATH"
+            echo "✅ KERNEL_REPOS=$KERNEL_REPOS"
+            echo "KERNEL_REPOS=$KERNEL_REPOS" >> "$GITHUB_ENV"
+          else
+            echo "❎ 未找到 build.config.msm.common，可能是天玑清单或纯 Kleaf 构建结构"
+          fi
+
+          # 移除 ABI 保护
+          for dir in kernel_platform/common kernel_platform/$KERNEL_REPOS; do
+            if [ -e "$dir/BUILD.bazel" ]; then
+              sed -i '/^[[:space:]]*"protected_exports_list"[[:space:]]*:[[:space:]]*"android\/abi_gki_protected_exports_aarch64",$/d' "$dir/BUILD.bazel"
+            fi
+            rm -f "$dir/android/abi_gki_protected_exports_"* 2>/dev/null || echo "No protected exports in $dir"
+          done
+
+          # 移除构建审查
+          if grep -q 'check_defconfig' kernel_platform/common/build.config.gki; then
+            sed -i 's/check_defconfig//' kernel_platform/common/build.config.gki
+          fi
+          if grep -q 'check_defconfig = None,' kernel_platform/build/kernel/kleaf/common_kernels.bzl; then
+            sed -i 's/check_defconfig = None,/check_defconfig = "disabled",/' kernel_platform/build/kernel/kleaf/common_kernels.bzl
+            sed -i 's/if check_defconfig == None:/if False:  # check_defconfig == None:/' kernel_platform/build/kernel/kleaf/common_kernels.bzl
+          fi
+
+      - name: Kernel Version Handling
+        env:
+          DEVICE_KERNEL: ${{ '6.12.23' }}
+        run: |
+          cd kernel_workspace/kernel_platform
+          # 获取内核 Android 版本号(KANDROID_VERSION)以及内核版本号(KERNEL_VERSION 2位)
+          for f in ./common/build.config.constants ./common/build.config.common; do
+            if [ -f "$f" ]; then
+              KMI=$(grep -m1 '^BRANCH=' "$f" | cut -d= -f2)
+              [ -n "$KMI" ] && break
+            fi
+          done
+          if [[ -z "$KMI" && -n "$KERNEL_REPOS" ]]; then
+            KMI=$(grep -m1 '^android' "./$KERNEL_REPOS/android/ACK_SHA" | cut -d- -f1,2)
+          fi
+          if [ -n "$KMI" ]; then
+            echo "KMI=$KMI" >> $GITHUB_ENV
+            echo "KANDROID_VERSION=${KMI%-*}" >> $GITHUB_ENV
+            echo "KERNEL_VERSION=${KMI#*-}" >> $GITHUB_ENV
+          else
+            echo "No KMI found in build.config* and ACK_SHA files"
+          fi
+
+          # 从 Makefile 获取完整内核版本号 (CD) 并拆分
+          VERSIONLEVEL=$(awk '/^VERSION =/ {print $3}' ./common/Makefile)
+          PATCHLEVEL=$(awk '/^PATCHLEVEL =/ {print $3}' ./common/Makefile)
+          SUBLEVEL=$(awk '/^SUBLEVEL =/ {print $3}' ./common/Makefile)
+          echo "VERSIONLEVEL=$VERSIONLEVEL" >> $GITHUB_ENV
+          echo "PATCHLEVEL=$PATCHLEVEL" >> $GITHUB_ENV
+          echo "SUBLEVEL=$SUBLEVEL" >> $GITHUB_ENV
+          ORIG_VERSION=$(awk '/^VERSION =/ {v=$3} /^PATCHLEVEL =/ {p=$3} /^SUBLEVEL =/ {s=$3} END {print v"."p"."s}' ./common/Makefile)
+
+          # 与用户填写的设备内核版本核对，不一致直接停止，避免刷入后无法开机
+          DEVICE_KERNEL=$(printf '%s' "$DEVICE_KERNEL" | tr -d '[:space:]')
+          DEV_VER=$(printf '%s' "$DEVICE_KERNEL" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || true)
+          if [ -z "$DEV_VER" ]; then
+            echo "::error title=Kernel Version::设备内核版本格式不对：「$DEVICE_KERNEL」，请填写如 6.1.141"
+            exit 1
+          fi
+          if [ "$DEV_VER" != "$ORIG_VERSION" ]; then
+            echo "::error title=Kernel Version::源码内核版本 $ORIG_VERSION 与设备 $DEV_VER 不一致，刷入可能无法开机，已停止构建"
+            exit 1
+          fi
+          echo "::notice title=Kernel Version::设备内核版本 $DEV_VER 与源码一致"
+
+          echo "CKERNEL_VERSION=$ORIG_VERSION" >> $GITHUB_ENV
+
+          # 提示本次源码的内核版本，刷入前需与设备一致
+          echo "::notice title=Kernel Version::本次源码内核版本 $ORIG_VERSION，刷入前请确认与设备一致（设置-关于本机-版本信息-内核版本），不一致可能无法开机"
+          echo "### 内核版本 / Kernel version: \`$ORIG_VERSION\`" >> $GITHUB_STEP_SUMMARY
+          if [ -n "$SOURCE_FIRMWARE" ]; then
+            echo "源码使用系统版本 $SOURCE_FIRMWARE 的版本（最新源码内核与设备不一致）。" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "刷入前请确认与设备一致（设置-关于本机-版本信息-内核版本），不一致可能无法开机。" >> $GITHUB_STEP_SUMMARY
+
+          # 内核版本的数字转换，仅前两位不包含 SUBLEVEL
+          echo "KERNEL_SHORT_PATCH_VERSION=$(echo $ORIG_VERSION | cut -d. -f1,2 | tr '.' '_')" >> $GITHUB_ENV
+
+      - name: Rust Version Handling
+        run: |
+          cd kernel_workspace/kernel_platform
+          # 从 build.config.constants 读取 RUSTC_VERSION
+          RUSTC_VERSION=""
+          if [[ -f ./common/build.config.constants ]]; then
+            RUSTC_VERSION=$(grep '^RUSTC_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
+          fi
+          if [[ -n "$RUSTC_VERSION" ]]; then
+            echo "✅ RUSTC_VERSION(原始)=$RUSTC_VERSION"
+            RUSTC_DIR_VERSION=$(echo "$RUSTC_VERSION" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+')
+            if [[ -z "$RUSTC_DIR_VERSION" ]]; then
+              RUSTC_DIR_VERSION="$RUSTC_VERSION"
+            fi
+            echo "✅ RUSTC_DIR_VERSION(用于目录匹配)=$RUSTC_DIR_VERSION"
+            echo "RUSTC_VERSION=$RUSTC_VERSION" >> $GITHUB_ENV
+            echo "RUSTC_DIR_VERSION=$RUSTC_DIR_VERSION" >> $GITHUB_ENV
+            echo "ENABLE_RUST=true" >> $GITHUB_ENV
+          else
+            echo "✅ RUSTC_VERSION 未找到，Rust 编译已禁用"
+            echo "ENABLE_RUST=false" >> $GITHUB_ENV
+          fi
+
+      # 自定义内核后缀
+      - name: Custom Kernel Suffix if set
+        if: ${{ env.SUFFIX != '' }}
+        run: |
+          cd kernel_workspace/kernel_platform
+          SUFFIX="${{ env.SUFFIX }}"
+          FAST_BUILD="${{ 'true' }}"
+
+          for f in ./common/scripts/setlocalversion ./"$KERNEL_REPOS"/scripts/setlocalversion ./external/dtc/scripts/setlocalversion; do
+            [ -f "$f" ] || continue
+            echo "Modifying: $f"
+
+            # Remove -dirty
+            sed -i 's/ -dirty//g' "$f"
+            sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' "$f"
+
+            if grep -q 'KERNELVERSION.*scm_version' "$f"; then
+              echo "Detected NEW setlocalversion format"
+              sed -i "s|echo \"\${KERNELVERSION}.*scm_version}\"|echo \"\${KERNELVERSION}-${KANDROID_VERSION}-${SUFFIX}\"|" "$f"
+            elif grep -q 'echo "\$res"' "$f"; then
+              echo "Detected OLD setlocalversion format"
+              if [ "$FAST_BUILD" = "true" ]; then
+                echo "FAST_BUILD enabled: using static res"
+                sed -i "s/^res=.*/res=\"-${KANDROID_VERSION}-${SUFFIX}\"/" "$f"
+              else
+                echo "Standard build: injecting suffix via cut/echo"
+                if [[ -f ./build_with_bazel.py ]]; then
+                  echo "使用官方脚本编译且当使用 build_with_bazel 时，可能受特殊符号数量限制，编译失败请修改"
+                  echo "When using the official script and building with build_with_bazel, the build may fail due to a limit on the number of special characters. Please modify the configuration if that happens."
+                fi
+                tac "$f" | sed "0,/echo \"\\\$res\"/s//res=\\\$(echo \\\$res | cut -d- -f1-2)-${SUFFIX}; echo \"\\\$res\";/" | tac > "$f.tmp" && mv "$f.tmp" "$f"
+              fi
+            else
+              echo "Unknown format, appending echo manually"
+              echo "echo \"\$res-${SUFFIX}\"" >> "$f"
+            fi
+            chmod +x "$f"
+          done
+
+      # 伪官方格式的随机后缀（仅在 SUFFIX 未设置时生效）*
+      - name: Custom Kernel Random Suffix if empty
+        if: ${{ env.SUFFIX == '' }}
+        run: |
+          cd kernel_workspace/kernel_platform
+          FAST_BUILD="${{ 'true' }}"
+
+          # 生成随机数字和随机hash
+          RANDOM_DIGIT=$(od -An -N1 -tu1 < /dev/urandom | tr -d '[:space:]' | awk '{print $1 % 11}')
+          RANDOM_HASH=$(od -An -N7 -tx1 /dev/urandom | tr -d ' \n')
+          RANDOM_SUFFIX="${RANDOM_DIGIT}-o-g${RANDOM_HASH}"
+
+          for f in ./common/scripts/setlocalversion ./"$KERNEL_REPOS"/scripts/setlocalversion ./external/dtc/scripts/setlocalversion; do
+            [ -f "$f" ] || continue
+            echo "Modifying: $f"
+
+            # Remove -dirty
+            sed -i 's/ -dirty//g' "$f"
+            sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' "$f"
+
+            if grep -q 'KERNELVERSION.*scm_version' "$f"; then
+              echo "Detected NEW setlocalversion format"
+              sed -i "s|echo \"\${KERNELVERSION}.*scm_version}\"|echo \"\${KERNELVERSION}-${KANDROID_VERSION}-${RANDOM_SUFFIX}\"|" "$f"
+            elif grep -q 'echo "\$res"' "$f"; then
+              echo "Detected OLD setlocalversion format"
+              if [ "$FAST_BUILD" = "true" ]; then
+                echo "FAST_BUILD enabled: using static res with random suffix"
+                sed -i "s/^res=.*/res=\"-${KANDROID_VERSION}-${RANDOM_SUFFIX}\"/" "$f"
+              else
+                echo "Standard build: injecting random suffix via cut/echo"
+                tac "$f" | sed "0,/echo \"\\\$res\"/s//res=\\\$(echo \\\$res | cut -d- -f1-2)-${RANDOM_SUFFIX}; echo \"\\\$res\";/" | tac > "$f.tmp" && mv "$f.tmp" "$f"
+              fi
+            else
+              echo "Unknown format, appending echo manually"
+              echo "echo \"\$res-${RANDOM_SUFFIX}\"" >> "$f"
+            fi
+            chmod +x "$f"
+          done
+
+      - name: Apply Security Fixes
+        if: ${{ 'true' != 'false' }}
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          python3 "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/apply_security_patches.py" "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/security"
+
+      - name: Add SukiSU Nova
+        run: |
+          cd kernel_workspace/kernel_platform
+          KSU_META="${{ 'main/builtin-new/OnePlus-OKI/5a3ec4145059ed2c4f22c70a16a28a616e104c33' }}"
+
+          # 必须包含三个分隔符（至少四个字段）
+          if [[ "$(grep -o '/' <<< "$KSU_META" | wc -l)" -lt 3 ]]; then
+            echo "错误: KSU_META 参数缺少必要的分隔符 '/'，格式应为: 管理器分支名/内置分支名/自定义标识(可省略)/提交hash(可省略)"
+            exit 10
+          fi
+
+          # 解析字段：分支 / 自定义标识 / 手动 hash
+          IFS='/' read -r KSU_MANAGER_BRANCH KSU_BUILTIN_BRANCH KSU_CUSTOM_TAG MANUAL_HASH <<< "$KSU_META"
+          echo "KSU_MANAGER_BRANCH=$KSU_MANAGER_BRANCH" >> $GITHUB_ENV
+          echo "KSU_BUILTIN_BRANCH=$KSU_BUILTIN_BRANCH" >> $GITHUB_ENV
+          [[ -n "$KSU_CUSTOM_TAG" ]] && echo "自定义版本标识: $KSU_CUSTOM_TAG" || echo "自定义版本标识: 未启用"
+          [[ -n "$MANUAL_HASH" ]] && echo "手动指定 hash: $MANUAL_HASH" || echo "手动指定 hash: 未启用"
+
+          # 直接从 GitHub 克隆并接入内核树，规避上游 main/builtin-new 分支 setup.sh 指向私有 Forgejo 或缺少目标目录的问题
+          git clone https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          cd ./KernelSU
+          if [[ -n "$MANUAL_HASH" ]]; then
+            git checkout "$MANUAL_HASH"
+            SHORT_HASH=${MANUAL_HASH:0:8}
+          else
+            git checkout "$KSU_BUILTIN_BRANCH"
+          fi
+
+          # builtin-new 的 SUSFS 路径未启用已有的 access seqno 校正钩子
+          if [[ "$KSU_BUILTIN_BRANCH" == "builtin-new" ]]; then
+            SELINUX_PATCH="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/selinux/susfs-access-seqno-fix.patch"
+            git apply --check "$SELINUX_PATCH"
+            git apply "$SELINUX_PATCH"
+            echo "::notice title=SELinux::已启用 SUSFS access seqno 一致性修复"
+          fi
+
+          DRIVER_DIR="$PWD/../common/drivers"
+          ln -sf "$(realpath --relative-to="$DRIVER_DIR" "$PWD/kernel")" "$DRIVER_DIR/kernelsu"
+          grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> "$DRIVER_DIR/Makefile"
+          grep -q 'source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig" || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' "$DRIVER_DIR/Kconfig"
+
+          # SukiSU 的 pkg_observer.c 若无条件调用 SUSFS 函数，不编 SUSFS 时会编译失败
+          if [ "${{ 'true' }}" = "false" ]; then
+            grep -rl --include='*.c' 'susfs_parse_priority_app_strings();' kernel | while read -r f; do
+              sed -i 's/^\([[:space:]]*\)susfs_parse_priority_app_strings();/#ifdef CONFIG_KSU_SUSFS\n\1susfs_parse_priority_app_strings();\n#endif/' "$f"
+              echo "已为 $f 中的 SUSFS 调用加上 #ifdef"
+            done
+          fi
+
+          KSU_VERSION_TAG=$(curl -fsSL https://api.github.com/repos/SukiSU-Nova/SukiSU-Nova/releases/latest \
+            | grep '"tag_name":' | sed -E 's/.*"v?([^"]+)".*/\1/' || true)
+          if [[ -z "$KSU_VERSION_TAG" ]]; then
+            KSU_VERSION_TAG="3.0.0"
+          fi
+          echo "KSU_VERSION_TAG=$KSU_VERSION_TAG" >> $GITHUB_ENV
+
+          GIT_HASH=$(git rev-parse --short=8 HEAD)
+          echo "GIT_HASH=$GIT_HASH"
+
+          # 组装版本号
+          if [[ -n "$MANUAL_HASH" ]]; then
+            USE_HASH="$SHORT_HASH"
+          else
+            USE_HASH="$GIT_HASH"
+          fi
+          if [[ -z "$KSU_CUSTOM_TAG" ]]; then
+            VERSION_FULL="v$KSU_VERSION_TAG-$USE_HASH@$KSU_BUILTIN_BRANCH"
+          else
+            VERSION_FULL="v$KSU_VERSION_TAG-$KSU_CUSTOM_TAG@$KSU_BUILTIN_BRANCH[$USE_HASH]"
+          fi
+
+          ESC_VERSION_FULL=$(printf '%s' "$VERSION_FULL" | sed 's/[&|\\/]/\\&/g')
+          ESC_KSU_VERSION_TAG=$(printf '%s' "$KSU_VERSION_TAG" | sed 's/[&|\\/]/\\&/g')
+
+          if grep -q '^KSU_VERSION_FULL := ' kernel/Makefile; then
+            sed -i "s|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := $ESC_VERSION_FULL|" kernel/Makefile
+          else
+            awk -v full="$VERSION_FULL" '
+              /^REPO_OWNER[[:space:]]*:=/ && !done {
+                print
+                print ""
+                print "KSU_VERSION_FULL := " full
+                done=1
+                next
+              }
+              { print }
+            ' kernel/Makefile > kernel/Makefile.tmp && mv kernel/Makefile.tmp kernel/Makefile
+          fi
+
+          if grep -q '^VERSION_TAG[[:space:]]*:=' kernel/Makefile; then
+            sed -i "s|^VERSION_TAG[[:space:]]*:=.*|VERSION_TAG := $ESC_KSU_VERSION_TAG|" kernel/Makefile
+          fi
+          if grep -q '^KSU_VERSION_API := ' kernel/Makefile; then
+            sed -i "s|^KSU_VERSION_API := .*|KSU_VERSION_API := $ESC_KSU_VERSION_TAG|" kernel/Makefile
+          fi
+
+          VERSION_BASE=$(awk -F':=' '/^VERSION_BASE[[:space:]]*:=/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' kernel/Makefile)
+          VERSION_OFFSET=$(awk -F':=' '/^VERSION_OFFSET[[:space:]]*:=/ {gsub(/[[:space:]]/, "", $2); print $2; exit}' kernel/Makefile)
+          VERSION_BASE=${VERSION_BASE:-30000}
+          VERSION_OFFSET=${VERSION_OFFSET:-4001}
+          COMMIT_COUNT=$(git rev-list --count "origin/$KSU_MANAGER_BRANCH" 2>/dev/null || git rev-list --count "$KSU_MANAGER_BRANCH" 2>/dev/null || echo "$VERSION_OFFSET")
+          KSU_VERSION=$((VERSION_BASE + COMMIT_COUNT - VERSION_OFFSET))
+          echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+
+          echo "::group::最终 Makefile 中版本信息及部分调试结果预览"
+          grep -nE '^(REPO_OWNER|REPO_NAME|REPO_BRANCH|VERSION_BASE|VERSION_OFFSET|KSU_VERSION_API|KSU_VERSION_FULL|VERSION_TAG|GIT_BIN|CURL_BIN)' kernel/Makefile
+          echo "::endgroup::"
+
+      - name: Apply Fake Patches
+        if: ${{ 'true' != 'false' }}
+        run: |
+          kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" apply "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
+
+      - name: Apply Patches SukiSU Nova
+        env:
+          FILE: ${{ env.FILE }}
+        run: |
+          cd kernel_workspace
+          if [ "${{ 'true' }}" != "false" ]; then
+            SUSFS_META="${{ env.SUSFS_META }}"
+            git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}${{ 'false' == 'true' && '-dev' || '' }}
+            cd susfs4ksu
+            if [ -n "$SUSFS_META" ]; then
+              if [[ "$SUSFS_META" =~ ^[0-9]+$ ]]; then
+                git checkout HEAD~$SUSFS_META
+              else
+                git checkout "$SUSFS_META"
+              fi
+            else
+              echo "SUSFS_META 为空，使用最新上游 SUSFS"
+            fi
+            cd ..
+          fi
+          if [ "${{ 'false' }}" = "true" ]; then
+            git clone https://github.com/siri666666/lz4_oplus.git
+          fi
+          git clone https://github.com/SukiSU-Nova/SukiSU_patch.git
+          cd kernel_platform
+          if [ "${{ 'true' }}" != "false" ]; then
+            echo "正在拉取susfs补丁"
+            cp ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
+            cp ../susfs4ksu/kernel_patches/fs/* ./common/fs/
+            cp ../susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
+          fi
+
+          cd ./common
+
+          if [ "$KMI" == "android13-5.15" ] && [ "$SUBLEVEL" -lt 123 ]; then
+            echo "修复内核版本为5.15.0~5.15.123仅支持旧版C库造成的一些bug"
+            cp "${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches/fix_5.15.legacy" ./fix_5.15.legacy.patch
+            patch -p1 < fix_5.15.legacy.patch
+            echo "fix_5.15_patch完成"
+          fi
+
+          if [ "${{ 'true' }}" != "false" ]; then
+            echo "正在打susfs补丁"
+            kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" context "$PWD" "$PWD/50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
+            patch -p1 < 50_add_susfs_in_gki-${{ env.KANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+            echo "susfs_patch完成"
+          fi
+          source $REJ_CHECKER
+          check_rejects .
+
+      - name: Revert and Postfix Fake Patches
+        if: ${{ 'true' != 'false' }}
+        run: |
+          kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" postfix "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
+          kotlin "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/PatchFakePatches.kts" revert "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/common"
+
+      # OGKI转换GKI，无需修改 dtbo 开机
+      - name: Apply Convert HMBIRD_OGKI to HMBIRD_GKI
+        if: ${{ (fromJSON(env.VERSIONLEVEL) > 6 || (fromJSON(env.VERSIONLEVEL) == 6 && fromJSON(env.PATCHLEVEL) >= 6)) }}
+        run: |
+          PATCH_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches"
+          cd kernel_workspace/kernel_platform/common
+          for p in ./kernel/sched/hmbird* ./vendor/oplus/kernel/cpu/sched_ext/hmbird*; do
+            [ -d "$p" ] && {
+              echo "源码中风驰代码已经存在，启用二次回退"
+              exit 0
+            }
+          done
+          sed -i '1iobj-y += hmbird_patch.o' drivers/Makefile
+          echo "正在打OGKI转换GKI补丁"
+          patch -p1 -F 3 < "${PATCH_DIR}/hmbird_patch.patch" || true
+          echo "OGKI转换GKI_patch完成"
+          source $REJ_CHECKER
+          check_rejects .
+
+      - name: Apply UNICODE_BYPASS
+        if: ${{ 'true' == 'true' }}
+        run: |
+          PATCH_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches"
+          cd kernel_workspace/kernel_platform/common
+          if [ "$VERSIONLEVEL" -lt 6 ]; then
+            patch -p1 --forward < "${PATCH_DIR}/unicode_bypass_fix_6.1-.patch" || true
+          else
+            patch -p1 --forward < "${PATCH_DIR}/unicode_bypass_fix_6.1+.patch" || true
+          fi
+          source $REJ_CHECKER
+          check_rejects .
+
+      - name: Apply LZ4_DEV
+        if: ${{ 'false' == 'true' }}
+        run: |
+          set -euo pipefail
+          LZ4_REPO="${GITHUB_WORKSPACE}/kernel_workspace/lz4_oplus"
+          cd kernel_workspace/kernel_platform/common
+          . "${LZ4_REPO}/apply_lz4_oplus.sh"
+
+      - name: Fix Duplicate test_task_ux Export
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          # 厂商模块 oplus_bsp_sched_assist.ko 已导出 test_task_ux，内核重复导出会导致其在第一阶段加载失败而无法开机
+          if grep -q "^EXPORT_SYMBOL_GPL(test_task_ux);" block/blk-mq.c 2>/dev/null; then
+            sed -i "/^EXPORT_SYMBOL_GPL(test_task_ux);$/d" block/blk-mq.c
+            echo "已移除 block/blk-mq.c 中重复的 test_task_ux 导出"
+          fi
+
+      - name: Fix oplus_task_struct Layout
+        if: ${{ env.FILE == 'oneplus_pad2_b' }}
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          # 原厂 oplus_task_struct 在 lkinfo 后有风驰 scx 字段（176 字节），公开源码删了它导致布局错位、开机崩溃；目前只核对过 pad2_b 源码对应的原厂布局
+          # FILE 是实际使用的源码机型，借用 pad2_b 源码（如平板 Pro 国行）时同样会执行
+          python3 "$GITHUB_WORKSPACE/kernel_workspace/Action-Build/scripts/fix_oplus_task_struct.py" kernel/locking/sa_common_struct.h
+
+      - name: Apply LSM_BBG
+        if: ${{ 'true' == 'true' }}
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          echo "正在启用内核级基带保护支持…"
+          curl -LSs https://raw.githubusercontent.com/vc-teahouse/Baseband-guard/main/setup.sh | bash
+          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' ./security/Kconfig
+
+      # 配置信息，带*为附加项目，具有一定危险性和不确定性
+      - name: Add Configuration Settings
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          CONFIG_FILE=./arch/arm64/configs/gki_defconfig
+          MAKEFILE=./kernel/Makefile
+
+          declare -a HIDE_CONFIGS=()
+
+          set_config() {
+            local val="$1"
+            local key="${val%%=*}"
+            if grep -qF "${key}=" "$CONFIG_FILE" || grep -qF "# ${key} is not set" "$CONFIG_FILE"; then
+              VAL="$val" awk -v key="$key" '
+                $0 == "# " key " is not set" || index($0, key "=") == 1 { print ENVIRON["VAL"]; next }
+                { print }
+              ' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE" || rm -f "${CONFIG_FILE}.tmp"
+            else
+              printf '%s\n' "$val" >> "$CONFIG_FILE"
+            fi
+          }
+
+          set_hide_config() {
+            local val="$1"
+            local key="${val%%=*}"
+            set_config "$val"
+            HIDE_CONFIGS+=("$key")
+          }
+
+          inject_fake_config() {
+            [ "${#HIDE_CONFIGS[@]}" -eq 0 ] && return 0
+            local marker="# --- fake_config injector ---"
+            if ! grep -qF "$marker" "$MAKEFILE"; then
+              {
+                printf '\n%s\n' "$marker"
+                printf 'ifneq ($(strip $(CONFIG_FAKE_DISABLE)),)\n'
+                printf '$(obj)/config_data: $(KCONFIG_CONFIG) FORCE\n'
+                printf '\t$(Q)sed $(foreach opt,$(CONFIG_FAKE_DISABLE),-e '"'"'s|^$(opt)=.*|# $(opt) is not set|'"'"') $(KCONFIG_CONFIG) > $@\n'
+                printf 'endif\n'
+              } >> "$MAKEFILE"
+            fi
+            echo "CONFIG_FAKE_DISABLE=${HIDE_CONFIGS[*]}" >> "$GITHUB_ENV"
+          }
+          trap 'inject_fake_config' EXIT
+
+          # SukiSU Nova配置
+          set_config "CONFIG_KSU=y"
+
+          # KPM配置
+          if [ "${{ 'KPM' }}" = "KPM" ] || [ "${{ 'KPM' }}" = "N/A" ]; then
+            set_config "CONFIG_KPM=y"
+          fi
+          if [ "${{ 'KPM' }}" = "KPN" ]; then
+            set_config "CONFIG_KPM=n"
+          fi
+
+          # SUSFS配置
+          if [ "${{ 'true' }}" != "false" ]; then
+            set_config "CONFIG_KSU_SUSFS=y"
+            set_config "CONFIG_KSU_SUSFS_SUS_PATH=y"
+            set_config "CONFIG_KSU_SUSFS_SUS_MAP=y"
+            set_config "CONFIG_KSU_SUSFS_SUS_MOUNT=y"
+            set_config "CONFIG_KSU_SUSFS_SUS_KSTAT=y"
+            set_config "CONFIG_KSU_SUSFS_SPOOF_UNAME=y"
+            set_config "CONFIG_KSU_SUSFS_ENABLE_LOG=y"
+            set_config "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y"
+            set_config "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y"
+            set_config "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y"
+          else
+            set_config "CONFIG_KSU_SUSFS=n"
+          fi
+
+          # TMPFS配置*
+          set_config "CONFIG_TMPFS_XATTR=y"
+          set_config "CONFIG_TMPFS_POSIX_ACL=y"
+
+          # LSM配置*
+          if [ "${{ 'true' }}" = "true" ]; then
+            set_config "CONFIG_BBG=y"
+          fi
+
+          # 构建依赖项调整及优化
+          if [ "$KERNEL_VERSION" = "5.15" ] && [[ "$CPU" == mt* ]]; then
+            set_config "CONFIG_OPLUS_SYSTEM_KERNEL=y"
+            set_config "CONFIG_OPLUS_FEATURE_CMDLINE=m"
+            set_config "CONFIG_OPLUS_FEATURE_OPLUSBOOT=m"
+            set_config "CONFIG_OPLUS_FEATURE_BUILDVARIANT=m"
+            set_config "CONFIG_OPLUS_FEATURE_OPROJECT=m"
+          fi
+          if [[ "$ENABLE_RUST" == "true" ]]; then
+            set_config "CONFIG_RUST=y"
+            set_config "CONFIG_ANDROID_BINDER_IPC_RUST=m"
+          fi
+
+      # Custom kernel build time, without adding #1 SMP PREEMPT 自定义内核构建时间，不要加入#1 SMP PREEMPT
+      - name: Custom BUILD_TIME
+        shell: bash
+        run: |
+          INPUT_TIME="${{ env.BUILD_TIME }}"
+          if [[ -n "$INPUT_TIME" ]]; then
+            DATESTR="$INPUT_TIME"
+            echo "Using input BUILD_TIME: $DATESTR"
+          else
+            DATESTR="$(TZ='UTC' date +'%a %b %d %T %Z %Y')"
+            echo "Using UTC time as fallback: $DATESTR"
+          fi
+          echo "KBUILD_BUILD_TIMESTAMP=${DATESTR}" >> "$GITHUB_ENV"
+          echo "KBUILD_BUILD_VERSION=1" >> "$GITHUB_ENV"
+          cd kernel_workspace/kernel_platform/
+          for f in ./common/scripts/mkcompile_h ./"$KERNEL_REPOS"/scripts/mkcompile_h; do
+            if [ -f "$f" ]; then
+              echo "Patching mkcompile_h with BUILD_TIME=$DATESTR"
+              if grep -q 'UTS_VERSION=' "$f"; then
+                perl -pi -e "s{UTS_VERSION=\"\\\$\\(.*?\\)\"}{UTS_VERSION=\"#1 SMP PREEMPT $DATESTR\"}" "$f"
+              else
+                perl -0777 -pi -e "s{cat <<EOF}{cat <<EOF\n#undef UTS_VERSION\n#define UTS_VERSION \"#1 SMP PREEMPT $DATESTR\" } unless /UTS_VERSION/" "$f"
+              fi
+            fi
+          done
+
+      - name: Disable GPUEB
+        if: ${{ env.KERNEL_VERSION == '5.10' && startsWith(env.CPU, 'mt') }}
+        run: |
+          echo "Disabling GPUEB for MTK kernel 5.10"
+          sed -i '/obj-y.*gpueb/d' kernel_workspace/kernel-5.10/drivers/gpu/mediatek/Makefile
+
+      - name: Fix libbpf for new glibc
+        run: |
+          cd kernel_workspace/kernel_platform/common
+          f="./tools/lib/bpf/libbpf.c"
+          if [ -f "$f" ]; then
+            sed -i -E 's/(\bres = )strstr\(sym_name, "\.llvm\."\)/\1(char *)strstr(sym_name, ".llvm.")/' "$f"
+            sed -i -E 's/(\bnext_path = )strchr\(s, '"'"':'"'"'\)/\1(char *)strchr(s, '"'"':'"'"')/' "$f"
+            grep -nE '\(char \*\)(strstr|strchr)' "$f" || echo "✅ 匹配失败，当前云控ubuntu版本无需此操作"
+          fi
+
+      - name: Fix SUSFS header include
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/kernel_platform/common
+          if [ ! -f include/linux/susfs_def.h ]; then
+            echo "::warning::没有 susfs_def.h，跳过"
+            exit 0
+          fi
+          H=include/linux/susfs_def.h
+          if ! grep -q 'linux/thread_info\.h' "$H"; then
+            sed -i '1i #include <linux/thread_info.h>' "$H"
+            sed -i '1i #include <linux/sched.h>' "$H"
+            sed -i '1i #include <linux/cred.h>' "$H"
+            echo "已让 susfs_def.h 自带 cred/sched/thread_info 头"
+          fi
+          head -8 "$H"
+          grep -q 'linux/thread_info\.h' "$H" || { echo "::error::susfs_def.h 头补充失败"; exit 1; }
+          n=0
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            if grep -q 'susfs_def\.h' "$f"; then
+              echo "已有 include: $f"
+            else
+              sed -i '1i #include <linux/susfs_def.h>' "$f"
+              echo "已补 include: $f"
+              n=$((n+1))
+            fi
+          done < <(grep -rl --include='*.c' 'susfs_is_current_proc_no_su' . || true)
+          echo "本次修补 $n 个文件"
+          grep -rl --include='*.c' 'susfs_is_current_proc_no_su' . | while IFS= read -r f; do
+            grep -q 'susfs_def\.h' "$f" || echo "::warning::$f 仍然缺少 susfs_def.h"
+          done
+
+      - name: Fix KernelSU lsm_id
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/kernel_platform/common
+          F=drivers/kernelsu/hook/lsm_hook.c
+          if [ ! -f "$F" ]; then
+            echo "::warning::$F 不存在，跳过"
+            exit 0
+          fi
+          if grep -q 'ksu_lsmid' "$F"; then
+            echo "已经修过 lsm_id"
+            exit 0
+          fi
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old_def = 'static struct security_hook_list ksu_hooks[] = {'
+          new_def = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)\n'
+                     'static struct lsm_id ksu_lsmid = { .name = "ksu", };\n'
+                     '#endif\n\n' + old_def)
+          if old_def not in s:
+              print('::error::找不到 ksu_hooks 定义')
+              sys.exit(1)
+          s = s.replace(old_def, new_def, 1)
+          old_call = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)\n'
+                      '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu");')
+          new_call = ('#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)\n'
+                      '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), &ksu_lsmid);\n'
+                      '#elif LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)\n'
+                      '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu");')
+          if old_call not in s:
+              print('::error::找不到 security_add_hooks 调用')
+              sys.exit(1)
+          s = s.replace(old_call, new_call, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('已给 lsm_hook.c 打 6.12 lsm_id 补丁')
+          PY
+          grep -n 'ksu_lsmid\|security_add_hooks' "$F"
+
+      - name: Fix KSU runner path
+        run: |
+          set -euo pipefail
+          cd kernel_workspace/kernel_platform/common
+          F=drivers/kernelsu/Makefile
+          if [ ! -e "$F" ]; then
+            echo "::warning::$F 不存在，跳过"
+            exit 0
+          fi
+          if ! grep -q 'KSU_KERNEL_DIR' "$F" && grep -q '^MDIR :=' "$F" && grep -q '^KSU_SRC :=' "$F"; then
+            echo "::notice::新版 Nova 使用 MDIR/KSU_SRC 路径定义，无需旧版 KSU_KERNEL_DIR 修复"
+            exit 0
+          fi
+          if grep -q 'patsubst %/,%,$(dir $(abspath' "$F"; then
+            echo "已经修过 KSU_KERNEL_DIR"
+            exit 0
+          fi
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          old = 'KSU_KERNEL_DIR := $(srctree)/$(src)'
+          new = 'KSU_KERNEL_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))'
+          if old not in s:
+              print('::error::没找到 KSU_KERNEL_DIR 定义')
+              sys.exit(1)
+          s = s.replace(old, new, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('已把 KSU_KERNEL_DIR 改为绝对路径')
+          PY
+          grep -n 'KSU_KERNEL_DIR' "$F"
+
+      - name: Build Kernel FAST
+        if: ${{ 'true' == 'true' }}
+        id: fast_build
+        run: |
+          cd kernel_workspace/kernel_platform
+
+          # 自动检测 LLVM_IAS
+          if [[ -f ./common/build.config.arm ]] && grep -q '^LLVM_IAS=1' ./common/build.config.arm; then
+            USE_LLVM_IAS=true
+          else
+            USE_LLVM_IAS=false
+          fi
+
+          # 强制递推路径
+          CLANG_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/clang/host/linux-x86' \; -print | head -1)
+          CLANG_PREBUILT_NAME=$(basename "${CLANG_PREBUILT_NAME:-}")
+          echo "✅ CLANG_PREBUILT_NAME=$CLANG_PREBUILT_NAME"
+
+          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/kernel-build-tools' \; -print | head -1)
+          KERNEL_BUILD_TOOLS_PREBUILT_NAME=$(basename "${KERNEL_BUILD_TOOLS_PREBUILT_NAME:-}")
+          echo "✅ KERNEL_BUILD_TOOLS_PREBUILT_NAME=$KERNEL_BUILD_TOOLS_PREBUILT_NAME"
+
+          if [[ "$ENABLE_RUST" == "true" ]]; then
+            RUST_TOOLS_PREBUILT_NAME=$(find "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform" -maxdepth 1 -type d -name 'prebuilts*' -exec test -d '{}/rust' \; -print | head -1)
+            RUST_TOOLS_PREBUILT_NAME=$(basename "${RUST_TOOLS_PREBUILT_NAME:-}")
+            echo "✅ RUST_TOOLS_PREBUILT_NAME=$RUST_TOOLS_PREBUILT_NAME"
+          fi
+
+          # 从 build.config.common 读取 CLANG_PREBUILT_BIN，或者用递推路径 fallback
+          CLANG_PREBUILT_BIN=""
+          if [[ -f ./common/build.config.common ]]; then
+            CLANG_PREBUILT_BIN=$(grep '^CLANG_PREBUILT_BIN=' ./common/build.config.common | cut -d'=' -f2-)
+          fi
+
+          if [[ -z "$CLANG_PREBUILT_BIN" ]]; then
+            CLANG_PREBUILT_BIN="${CLANG_PREBUILT_NAME}/clang/host/linux-x86/clang-zakozako/bin"
+          fi
+
+          # 优先尝试从 CLANG_PREBUILT_BIN 识别出 clang-r，再去掉 clang-，作为 CLANG_VERSION
+          if [[ "$CLANG_PREBUILT_BIN" =~ clang-(r[0-9a-z]+) ]]; then
+            CLANG_VERSION="${BASH_REMATCH[1]}"
+          else
+            # 如果未匹配到，尝试从 build.config.constants 提取
+            if [[ -f ./common/build.config.constants ]]; then
+              CLANG_VERSION=$(grep '^CLANG_VERSION=' ./common/build.config.constants | cut -d'=' -f2 || true)
+            fi
+          fi
+
+          if [[ -z "$CLANG_VERSION" ]]; then
+            echo "⚠️ 未能从 CLANG_PREBUILT_BIN 或 build.config.constants 获取到 Clang 版本，回退至官方构建脚本"
+            echo "fallback=true" >> "$GITHUB_OUTPUT"
+            echo "请考虑关闭 FAST_BUILD 并提交问题"
+            exit 0
+          fi
+
+          CLANG_PREBUILT_BIN="${CLANG_PREBUILT_BIN/\$\{CLANG_VERSION\}/$CLANG_VERSION}"
+          CLANG_PREBUILT_BIN="${CLANG_PREBUILT_BIN/clang-zakozako/clang-${CLANG_VERSION}}"
+
+          echo "✅ CLANG_PREBUILT_BIN=$CLANG_PREBUILT_BIN"
+          echo "✅ CLANG_VERSION=$CLANG_VERSION"
+          echo "✅ USE_LLVM_IAS=$USE_LLVM_IAS"
+
+          set +u
+          source "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/build/kernel/_setup_env.sh" 2>/dev/null || true
+          set -u
+
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_PREBUILT_BIN:$PATH"
+          CLANG_LIB_PATH="${CLANG_PREBUILT_BIN%/bin}"
+          if [[ -d "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_LIB_PATH/lib" ]]; then
+            export LIBCLANG_PATH="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_LIB_PATH/lib"
+          elif [[ -d "$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/clang-${CLANG_VERSION}/lib" ]]; then
+            export LIBCLANG_PATH="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/clang-${CLANG_VERSION}/lib"
+          else
+            export LIBCLANG_PATH="$(clang --print-resource-dir 2>/dev/null | sed 's|/lib/clang/.*||')/lib" 
+            echo "⚠️ LIBCLANG_PATH fallback to system: $LIBCLANG_PATH"
+          fi
+          echo "✅ LIBCLANG_PATH=$LIBCLANG_PATH"
+          export PATH="/usr/lib/ccache:$PATH"
+
+          # BINDGEN 检测与 fallback
+          if [[ "$ENABLE_RUST" == "true" ]]; then
+            BINDGEN_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_PREBUILT_NAME/clang-tools/linux-x86/bin/bindgen"
+            if [ -x "$BINDGEN_BIN" ]; then
+              export BINDGEN="$BINDGEN_BIN"
+              echo "✅ bindgen exists: $BINDGEN_BIN"
+            else
+              echo "⚠️ prebuilts bindgen 未找到，fallback 到 cargo 安装 bindgen 0.69.5"
+              echo "::group::Install bindgen via cargo"
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+              source "$HOME/.cargo/env"
+              cargo install bindgen-cli --version 0.69.5
+              echo "::endgroup::"
+              BINDGEN_BIN=$(which bindgen)
+              export BINDGEN="$BINDGEN_BIN"
+              echo "✅ BINDGEN_BIN (cargo): $BINDGEN_BIN"
+            fi
+          fi
+
+          # PAHOLE 检测与 fallback
+          PAHOLE_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$KERNEL_BUILD_TOOLS_PREBUILT_NAME/kernel-build-tools/linux-x86/bin/pahole"
+          if [ ! -x "$PAHOLE_BIN" ]; then
+            PAHOLE_BIN="$(which pahole 2>/dev/null)"
+            [ -x "$PAHOLE_BIN" ] && echo "⚠️ pahole fallback to PATH: $PAHOLE_BIN"
+          fi
+          if [ -x "$PAHOLE_BIN" ]; then
+            echo "✅ pahole exists: $PAHOLE_BIN"
+          else
+            echo "❌ pahole 完全缺失，终止构建"
+            exit 13
+          fi
+
+          # RUSTC 检测与 fallback
+          if [[ "$ENABLE_RUST" == "true" ]]; then
+            RUSTC_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$RUST_TOOLS_PREBUILT_NAME/rust/linux-x86/$RUSTC_DIR_VERSION/bin/rustc"
+            if [ ! -x "$RUSTC_BIN" ]; then
+              RUSTC_BIN="$(which rustc 2>/dev/null)"
+              [ -x "$RUSTC_BIN" ] && echo "⚠️ rustc fallback to PATH: $RUSTC_BIN"
+            fi
+            if [ -x "$RUSTC_BIN" ]; then
+              echo "✅ rustc exists: $RUSTC_BIN"
+              export RUSTC="$RUSTC_BIN"
+            else
+              echo "❌ rustc 完全缺失且 ENABLE_RUST=true，终止构建"
+              exit 13
+            fi
+          fi
+
+          LD_WRAPPER=""
+          if [ "${{ 'false' }}" = "false" ] && [[ "$KERNEL_VERSION" == 5.* ]]; then
+            LDCACHE_DIR="${GITHUB_WORKSPACE}/kernel_workspace/.thinlto-cache"
+            mkdir -p "$LDCACHE_DIR"
+            LD_WRAPPER="${GITHUB_WORKSPACE}/kernel_workspace/ld-wrapper"
+            LLD_BIN="$(command -v ld.lld)"
+            if [[ -z "$LLD_BIN" ]]; then
+              echo "⚠️ ld.lld 未找到，无法创建 ld-wrapper"
+            fi
+            printf '#!/bin/bash\nexec "%s" "$@" --thinlto-cache-dir="%s" --thinlto-cache-policy=cache_size_bytes=3g --thinlto-jobs=%s\n' "$LLD_BIN" "$LDCACHE_DIR" "$(nproc --all)" > "$LD_WRAPPER"
+            chmod +x "$LD_WRAPPER"
+            echo "✅ ld-wrapper 已创建: $LD_WRAPPER (lld=$LLD_BIN, cache=$LDCACHE_DIR)"
+          fi
+
+          REAL_CLANG_BIN="$GITHUB_WORKSPACE/kernel_workspace/kernel_platform/$CLANG_PREBUILT_BIN/clang"
+          CC_WRAPPER="$GITHUB_WORKSPACE/kernel_workspace/cc-wrapper"
+          printf '#!/bin/bash\nexec ccache "%s" "$@"\n' "$REAL_CLANG_BIN" > "$CC_WRAPPER"
+          chmod +x "$CC_WRAPPER"
+          echo "✅ cc-wrapper 已创建: $CC_WRAPPER (clang=$REAL_CLANG_BIN)"
+
+          cd ./common
+
+          # 重映射物理路径
+          COMMON_REAL_PATH=$(pwd -P)
+          PLATFORM_REAL_PATH=$(dirname "$COMMON_REAL_PATH")
+          ROOT_REAL_PATH=$(dirname "$PLATFORM_REAL_PATH")
+          MAP="-fdebug-prefix-map=$ROOT_REAL_PATH=."
+          MPMAP="-fmacro-prefix-map=$ROOT_REAL_PATH=."
+          FPMAP="-ffile-prefix-map=$ROOT_REAL_PATH=."
+
+          # KCFLAGS
+          KCFLAGS="$MAP $FPMAP -no-canonical-prefixes -O2 -pipe -Wno-error -fno-stack-protector -D__ANDROID_COMMON_KERNEL__"
+          KCPPFLAGS="$MPMAP"
+
+          MAKE_ARGS=(
+            LLVM=1
+            ARCH=arm64
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CC="$CC_WRAPPER"
+            HOSTCC="$CC_WRAPPER"
+            HOSTLD=ld.lld
+            PAHOLE="$PAHOLE_BIN"
+            KCFLAGS="$KCFLAGS"
+            KCPPFLAGS="$KCPPFLAGS"
+          )
+
+          if [[ -n "${CONFIG_FAKE_DISABLE:-}" ]]; then
+            MAKE_ARGS+=(CONFIG_FAKE_DISABLE="$CONFIG_FAKE_DISABLE")
+          fi
+          if [[ -n "$LD_WRAPPER" ]]; then
+            MAKE_ARGS+=(LD="$LD_WRAPPER")
+          else
+            MAKE_ARGS+=(LD=ld.lld)     
+          fi
+          if [[ "$USE_LLVM_IAS" == "true" ]]; then
+            MAKE_ARGS+=(LLVM_IAS=1)
+          fi
+          if [[ "$ENABLE_RUST" == "true" ]]; then
+            MAKE_ARGS+=(RUSTC="$RUSTC_BIN")
+            MAKE_ARGS+=(BINDGEN="$BINDGEN_BIN")
+          fi
+
+          make O=out "${MAKE_ARGS[@]}" gki_defconfig --no-print-directory
+
+          if [[ "$KERNEL_VERSION" == 5.* ]]; then
+            echo "# 设置 LTO = thin"
+            scripts/config --file out/.config -e LTO_CLANG
+            scripts/config --file out/.config -e LTO_CLANG_THIN
+            scripts/config --file out/.config -d LTO_CLANG_NONE
+            scripts/config --file out/.config -d LTO_CLANG_FULL
+          fi
+
+          make O=out "${MAKE_ARGS[@]}" olddefconfig --no-print-directory
+          make -j"$(nproc --all)" O=out "${MAKE_ARGS[@]}"
+          ccache -s
+
+      - name: Fallback to Build Kernel
+        if: ${{ 'true' == 'false' || steps.fast_build.outputs.fallback == 'true' }}
+        run: |
+          cd kernel_workspace
+          if [ -f ./kernel_platform/build_with_bazel.py ]; then
+            ./kernel_platform/oplus/bazel/oplus_modules_variant.sh ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
+            ./kernel_platform/build_with_bazel.py -t ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
+          else
+            LTO=thin SYSTEM_DLKM_RE_SIGN=0 BUILD_SYSTEM_DLKM=0 KMI_SYMBOL_LIST_STRICT_MODE=0 \
+            ./kernel_platform/oplus/build/oplus_build_kernel.sh ${{ env.CPUD }} ${{ env.BUILD_METHOD }}
+          fi
+
+      - name: Make AnyKernel3
+        run: |
+          git clone https://github.com/siri666666/AnyKernel3 --depth=1
+          rm -rf ./AnyKernel3/.git
+          mkdir -p kernel_workspace/kernel_platform/out/Final-Image-Find/
+          image_path=""
+          if [ -d "./kernel_workspace/kernel_platform/common/out/" ]; then
+            image_path=$(find "./kernel_workspace/kernel_platform/common/out/" -name "Image" | head -n 1)
+            if [ -n "$image_path" ]; then
+              echo "✅ 使用 make 编译的统一路径，成功找到 Image 文件"
+            fi
+          fi
+          if [ -z "$image_path" ] && [ -d "./kernel_workspace/kernel_platform/out/" ]; then
+            image_path=$(find "./kernel_workspace/kernel_platform/out/" -name "Image" | head -n 1)
+            if [ -n "$image_path" ]; then
+              echo "✅ 使用官方脚本编译，成功找到 Image 文件"
+            fi
+          fi
+          if [ -z "$image_path" ]; then
+            echo "❌ 未找到 Image 文件，构建失败" >&2
+            exit 1
+          fi
+          if [ -f "$image_path" ]; then
+            echo "✅ Image file finally located at: $image_path"
+            cp "$image_path" ./AnyKernel3/Image
+            cp "$image_path" kernel_workspace/kernel_platform/out/Final-Image-Find/Image
+          fi
+
+      - name: Apply KPX and Replace Image
+        if: ${{ 'KPM' != 'N/A' }}
+        run: |
+          KPM_DIR="${GITHUB_WORKSPACE}/kernel_workspace/SukiSU_patch/kpm"
+          # KPM_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches/kpm"
+          KPN_DIR="${GITHUB_WORKSPACE}/kernel_workspace/Action-Build/patches/kpn"
+          OUT_DIR="${GITHUB_WORKSPACE}/kernel_workspace/kernel_platform/out/Final-Image-Find"
+          cd "${OUT_DIR}"
+          if [ "${{ 'KPM' }}" = "KPM" ]; then
+            # SukiSU_patch 的 patch_linux 自 2026-10-18 起内置 kpimg 为空（0x10 字节、版本 0），修补后入口跳到空白处、开机即崩；改用同目录的 kptools-linux + kpimg
+            cp "${KPM_DIR}/kptools-linux" "${KPM_DIR}/kpimg" .
+            chmod +x ./kptools-linux
+            ./kptools-linux -p -i ./Image -k ./kpimg -o ./oImage | tee kpx.log
+          else
+            cp "${KPN_DIR}/kptools-linux" "${KPN_DIR}/kpimg-linux" .
+            chmod +x ./kptools-linux
+            ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage | tee kpx.log
+          fi
+          KPIMG_SIZE=$(grep -oE 'kpimg: 0x[0-9a-f]+,0x[0-9a-f]+' kpx.log | head -n1 | sed 's/.*,//')
+          KPIMG_VER=$(grep -oE 'kpimg version: [0-9a-f]+' kpx.log | head -n1 | awk '{print $3}')
+          if [ -z "$KPIMG_SIZE" ] || [ $((KPIMG_SIZE)) -lt 65536 ] || [ "$KPIMG_VER" = "0" ]; then
+            echo "❌ 修补写入的 kpimg 异常（大小 ${KPIMG_SIZE:-未知}，版本 ${KPIMG_VER:-未知}），刷入会开机即崩，停止构建"
+            exit 1
+          fi
+          echo "✅ kpimg 已写入：大小 $KPIMG_SIZE，版本 $KPIMG_VER"
+          mv -f oImage Image
+          cp Image "${GITHUB_WORKSPACE}/AnyKernel3/Image"
+
+      - name: Download Latest SukiSU-Nova APK
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_JSON=$(gh api "repos/SukiSU-Nova/SukiSU-Nova/releases/latest" 2>/dev/null || true)
+          if [[ -z "$RELEASE_JSON" ]]; then
+            echo "Failed to fetch latest SukiSU-Nova release. Skipping APK download."
+            exit 0
+          fi
+          APK_URL=$(printf '%s' "$RELEASE_JSON" | jq -r '([.assets[] | select(.name | test("arm64-v8a.*\\.apk$")) | .browser_download_url][0]) // ([.assets[] | select(.name | test("\\.apk$")) | .browser_download_url][0]) // ""')
+          if [[ -z "$APK_URL" ]]; then
+            echo "No manager APK found in latest SukiSU-Nova release. Skipping download."
+            exit 0
+          fi
+          APK_NAME=$(basename "$APK_URL")
+          echo "Downloading SukiSU-Nova Manager APK: $APK_NAME"
+          curl -fL -o "./AnyKernel3/$APK_NAME" "$APK_URL"
+
+      - name: Set zip Suffix
+        id: suffix
+        env:
+          DEVICE_FIRMWARE: ${{ '16.0.3.503' }}
+        run: |
+          # 系统版本：自动改用旧源码时取实际用的那次，否则取填写的当前系统版本
+          OS_VERSION=$(printf '%s' "${SOURCE_FIRMWARE:-$DEVICE_FIRMWARE}" | grep -oE '[0-9]+(\.[0-9]+){2,3}' | head -n1)
+          echo "OS_VERSION=$OS_VERSION" >> $GITHUB_ENV
+          echo "value=${{ 'KPM' == 'KPM' && '_KPM' || 'KPM' == 'KPN' && '_KPN' || '' }}${{ 'true' != 'false' && '_SUSFS' || '' }}${{ 'true' == 'true' && '_BBG' || '' }}" >> $GITHUB_OUTPUT
+
+      - name: Upload AnyKernel3
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.FILE_BASE }}_Kernel${{ env.CKERNEL_VERSION }}_OS${{ env.OS_VERSION }}_SukiSU-Nova${{ env.KSUVER }}${{ steps.suffix.outputs.value }}
+          path: ./AnyKernel3/*
+
+      - name: Check Cache Size Before Save
+        if: ${{ 'false' == 'false' }}
+        id: cache_size_check
+        run: |
+          check_size() {
+            local CACHE_DIR="$1"
+            local CACHE_NAME="$2"
+            if [[ ! -d "$CACHE_DIR" ]]; then
+              echo "${CACHE_NAME}_save=false" >> "$GITHUB_OUTPUT"
+              return
+            fi
+            SIZE_MB=$(du -sm "$CACHE_DIR" | cut -f1)
+            echo "$CACHE_DIR 大小: ${SIZE_MB}MB"
+            if (( SIZE_MB >= 5 )); then
+              echo "${CACHE_NAME}_save=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning title=Cache Warning::$CACHE_NAME 小于 5MB，跳过保存"
+              echo "${CACHE_NAME}_save=false" >> "$GITHUB_OUTPUT"
+            fi
+          }
+          check_size "${{ env.CCACHE_DIR }}" "ccache"
+          check_size "${{ github.workspace }}/kernel_workspace/.thinlto-cache" "thinlto"
+
+      - name: Save Ccache
+        if: ${{ 'false' == 'false' && steps.cache_size_check.outputs.ccache_save == 'true' && steps.restore-ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-${{ github.ref_name }}-${{ env.FILE }}-${{ env.BUILD_METHOD }}-${{ 'true' == 'true' && 'alpha' || 'beta' }}-17.0
+
+      - name: Save ThinLTO Cache
+        if: ${{ 'false' == 'false' && 'true' == 'true' && steps.cache_size_check.outputs.thinlto_save == 'true' && steps.restore-thinlto.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ github.workspace }}/kernel_workspace/.thinlto-cache
+          key: thinlto-${{ runner.os }}-${{ github.ref_name }}-${{ env.FILE }}-17.0
+
+      - name: Post-build Disk Check
+        run: df -h
