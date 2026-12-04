@@ -1342,6 +1342,10 @@ jobs:
             echo "::warning::$F 不存在，跳过"
             exit 0
           fi
+          if ! grep -q 'KSU_KERNEL_DIR' "$F" && grep -q '^MDIR :=' "$F" && grep -q '^KSU_SRC :=' "$F"; then
+            echo "::notice::新版 Nova 使用 MDIR/KSU_SRC 路径定义，无需旧版 KSU_KERNEL_DIR 修复"
+            exit 0
+          fi
           if grep -q 'patsubst %/,%,$(dir $(abspath' "$F"; then
             echo "已经修过 KSU_KERNEL_DIR"
             exit 0
