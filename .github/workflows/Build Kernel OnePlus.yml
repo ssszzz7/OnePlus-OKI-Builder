@@ -924,6 +924,10 @@ jobs:
             git apply --check "$SELINUX_PATCH"
             git apply "$SELINUX_PATCH"
             echo "::notice title=SELinux::已启用 SUSFS access seqno 一致性修复"
+            GENDWARF_PATCH="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/ksu/nova-gendwarfksyms-skip.patch"
+            git apply --check "$GENDWARF_PATCH"
+            git apply "$GENDWARF_PATCH"
+            echo "::notice title=KernelSU::已保留 ksu.o 的 -g0 并跳过其 gendwarfksyms 符号版本生成"
           fi
 
           DRIVER_DIR="$PWD/../common/drivers"
