@@ -1,0 +1,13 @@
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 0745495..5264039 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -225,6 +225,8 @@ CFLAGS_REMOVE_ksu.o += -enable-trivial-auto-var-init-zero-knowing-it-will-be-rem
+ # if cflags can be macro'd, this will be called 'TRUST_ME'
+ CFLAGS_ksu.o += -fno-stack-protector -fno-stack-check
+ CFLAGS_REMOVE_ksu.o += -fsanitize=shadow-call-stack
++# ksu.o intentionally has no DWARF; its non-KMI exports need no gendwarfksyms version.
++$(obj)/ksu.o: private skip_gendwarfksyms = 1
+ endif # CONFIG_KSU_DEBUG
+ 
+ ## For susfs stuff ##
