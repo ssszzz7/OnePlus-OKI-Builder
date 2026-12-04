@@ -918,6 +918,14 @@ jobs:
             git checkout "$KSU_BUILTIN_BRANCH"
           fi
 
+          # builtin-new 的 SUSFS 路径未启用已有的 access seqno 校正钩子
+          if [[ "$KSU_BUILTIN_BRANCH" == "builtin-new" ]]; then
+            SELINUX_PATCH="$GITHUB_WORKSPACE/kernel_workspace/Action-Build/patches/selinux/susfs-access-seqno-fix.patch"
+            git apply --check "$SELINUX_PATCH"
+            git apply "$SELINUX_PATCH"
+            echo "::notice title=SELinux::已启用 SUSFS access seqno 一致性修复"
+          fi
+
           DRIVER_DIR="$PWD/../common/drivers"
           ln -sf "$(realpath --relative-to="$DRIVER_DIR" "$PWD/kernel")" "$DRIVER_DIR/kernelsu"
           grep -q "kernelsu" "$DRIVER_DIR/Makefile" || printf "\nobj-\$(CONFIG_KSU) += kernelsu/\n" >> "$DRIVER_DIR/Makefile"
