@@ -176,7 +176,7 @@ jobs:
           # 选项名和顺序直接读本工作流的 inputs 定义，增删改选项后这里自动跟着变
           wf = os.environ["GITHUB_WORKFLOW_REF"].split("@")[0].split("/", 2)[2]
           text = open(os.path.join(os.environ["GITHUB_WORKSPACE"], wf), encoding="utf-8").read()
-          block = text.split("\n    inputs:\n", 1)[1].split("\njobs:", 1)[0]
+          block = ""  #("\n    inputs:\n", 1)[1].split("\njobs:", 1)[0]
           defs = re.findall(r'(?m)^      ([A-Za-z_]+):\n(?:        (?!description).*\n)*        description: "(.*)"', block)
           inputs = json.loads(os.environ.get("INPUTS") or "{}")
           def show(v, desc):
